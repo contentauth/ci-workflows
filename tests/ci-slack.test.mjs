@@ -23,6 +23,20 @@ const repository = 'contentauth/c2pa-rs';
 const now = Date.parse('2026-11-18T08:30:00Z');
 const morning = Date.parse('2026-11-18T15:00:00Z');
 const halfDayMs = 12 * 60 * 60 * 1000;
+const snooze = {
+  failing_since: '2026-11-18T08:27:43Z',
+  until: '2026-11-20T15:00:00Z',
+  reason: 'Known failure; waiting for upstream fix',
+};
+function snoozeConfig(entries = { 1: snooze }) {
+  return notifier.configuration({
+    CI_SLACK_BRANCH: config.branch,
+    CI_SLACK_WORKFLOWS: JSON.stringify(config.workflowNames),
+    CI_SLACK_CALLER_PATH: config.callerPath,
+    CI_SLACK_REMINDER_SNOOZES: JSON.stringify(entries),
+  });
+}
+
 function run(overrides = {}) {
   return {
     name: 'Tier 1A',
@@ -659,6 +673,147 @@ test('reminder boundaries stay at 03:00 UTC and 15:00 UTC year-round', () => {
   }
 });
 
+test('active incident snoozes log suppression without advancing delivery state; expiry and removal resume', async () => {
+  const source = run({ conclusion: 'failure' });
+  const previous = transition(source, undefined, repository, { now }).state;
+  const snapshot = structuredClone(previous);
+  const logs = [];
+  const messages = [];
+  const send = async (text) => messages.push(text);
+  const options = { now: morning, sweep: true, log: (line) => logs.push(JSON.parse(line)) };
+  const custom = snoozeConfig();
+  for (const at of [morning, Date.parse(snooze.until) - 1]) {
+    const state = await notifier.notify(source, previous, repository, send, custom, { ...options, now: at });
+    assert.deepEqual(state, snapshot);
+    assert.equal(messages.length, 0);
+    assert.equal(logs.at(-1).decision, 'suppressed');
+    assert.equal(logs.at(-1).reason, 'snoozed');
+    assert.equal(logs.at(-1).snooze_reason, snooze.reason);
+    assert.equal(logs.at(-1).snooze_until, snooze.until);
+  }
+  const expired = await notifier.notify(source, previous, repository, send, custom, {
+    ...options, now: Date.parse(snooze.until),
+  });
+  assert.equal(messages.length, 1);
+  assert.equal(expired.last_reminder_slot, Date.parse(snooze.until));
+  assert.equal(logs.at(-1).reason, 'reminder');
+  await notifier.notify(source, expired, repository, send, custom, {
+    ...options, now: Date.parse(snooze.until) + 1,
+  });
+  assert.equal(messages.length, 1);
+  await notifier.notify(source, previous, repository, send, snoozeConfig({}), options);
+  assert.equal(messages.length, 2);
+  assert.deepEqual(previous, snapshot);
+});
+
+test('snoozing leaves other workflows and different incident timestamps unchanged', () => {
+  for (const [workflow_id, name, entries] of [
+    [2, 'Tier 1B', { 1: snooze }],
+    [1, 'Tier 1A', { 1: { ...snooze, failing_since: '2026-11-17T08:27:43Z' } }],
+  ]) {
+    const source = run({ conclusion: 'failure', workflow_id, name });
+    const previous = transition(source, undefined, repository, { now }).state;
+    const result = notifier.transition(source, previous, repository, snoozeConfig(entries), {
+      now: morning, sweep: true,
+    });
+    assert.equal(result.reason, 'reminder');
+    assert.equal(result.alert, true);
+  }
+});
+
+test('new failed runs and reruns still alert through either scheduled/completion lock order while snoozed', async () => {
+  const source = run({ conclusion: 'failure' });
+  const custom = snoozeConfig();
+  assert.equal(notifier.transition(source, undefined, repository, custom, { now }).reason, 'failure');
+  for (const sweepFirst of [true, false]) {
+    for (const identity of [{ run_number: 2 }, { run_attempt: 2 }]) {
+      const previous = transition(source, undefined, repository, { now }).state;
+      const next = run({ conclusion: 'failure', ...identity, updated_at: '2026-11-18T14:59:00Z' });
+      const snapshot = structuredClone(previous);
+      await assert.rejects(notifier.notify(next, previous, repository, async () => {
+        throw new Error('delivery failed');
+      }, custom, { now: morning, sweep: sweepFirst, log: () => {} }), /delivery failed/);
+      assert.deepEqual(previous, snapshot);
+
+      const messages = [];
+      const logs = [];
+      const options = { now: morning, log: (line) => logs.push(JSON.parse(line)) };
+      const send = async (text) => messages.push(text);
+      const saved = await notifier.notify(next, previous, repository, send, custom, {
+        ...options, sweep: sweepFirst,
+      });
+      assert.equal(logs.at(-1).reason, 'failure');
+      const overlapped = await notifier.notify(next, saved, repository, send, custom, {
+        ...options, sweep: !sweepFirst,
+      });
+      assert.equal(messages.length, 1);
+      assert.doesNotMatch(messages[0], /still failing/);
+      assert.equal(logs.at(-1).reason, sweepFirst ? 'duplicate-or-older' : 'snoozed');
+      assert.equal(overlapped.last_alert_at, morning);
+      assert.equal(overlapped.last_reminder_slot, undefined);
+      assert.equal(overlapped.failing_since, snapshot.failing_since);
+    }
+  }
+});
+
+test('recovery ends an incident snooze even with the unchanged variable still active', () => {
+  const source = run({ conclusion: 'failure' });
+  const custom = snoozeConfig();
+  const initial = transition(source, undefined, repository, { now }).state;
+  for (const sweep of [true, false]) {
+    const recovered = notifier.transition(run({ run_attempt: 2 }), initial, repository, custom, {
+      now: morning, sweep,
+    });
+    assert.equal(recovered.reason, 'recovered');
+    assert.equal(recovered.state.failing_since, undefined);
+    const failedAgain = run({
+      conclusion: 'failure', run_attempt: 3, updated_at: '2026-11-18T15:01:00Z',
+    });
+    const next = notifier.transition(failedAgain, recovered.state, repository, custom, {
+      now: morning + 60_000,
+    });
+    assert.equal(next.reason, 'failure');
+    assert.notEqual(next.state.failing_since, initial.failing_since);
+    const due = notifier.transition(failedAgain, next.state, repository, custom, {
+      now: morning + halfDayMs, sweep: true,
+    });
+    assert.equal(due.reason, 'reminder');
+    assert.equal(due.alert, true);
+    assert.ok(morning + halfDayMs < Date.parse(snooze.until));
+  }
+});
+
+test('invalid snooze documents fail explicitly and invalid entries are attributed per workflow', () => {
+  for (const value of ['not JSON', '[]', 'null', 'true', '"text"']) {
+    assert.throws(() => notifier.configuration({
+      CI_SLACK_BRANCH: config.branch,
+      CI_SLACK_WORKFLOWS: JSON.stringify(config.workflowNames),
+      CI_SLACK_CALLER_PATH: config.callerPath,
+      CI_SLACK_REMINDER_SNOOZES: value,
+    }), /reminder-snoozes must be a JSON object/);
+  }
+  for (const entry of [
+    null, [], 'invalid', {}, { ...snooze, until: undefined },
+    { ...snooze, reason: ' ' }, { ...snooze, reason: 123 },
+    { ...snooze, until: 'tomorrow' }, { ...snooze, until: '2026-11-20T15:00:00+00:00' },
+    { ...snooze, until: '2026-11-20T15:00:00' },
+    { ...snooze, until: '2027-02-30T15:00:00Z' },
+    { ...snooze, failing_since: 'invalid' }, { ...snooze, until: snooze.failing_since },
+    { ...snooze, until: '2026-11-17T15:00:00Z' }, { ...snooze, unexpected: true },
+  ]) {
+    const custom = snoozeConfig({ 1: entry });
+    assert.equal(custom.snoozeErrors.length, 1);
+    assert.throws(() => notifier.transition(run({ conclusion: 'failure' }), undefined, repository,
+      custom, { now }), /Invalid reminder-snoozes entry/);
+    assert.equal(notifier.transition(run({
+      workflow_id: 2, name: 'Tier 1B', conclusion: 'failure',
+    }), undefined, repository, custom, { now }).reason, 'failure');
+  }
+  for (const id of ['0', '-1', '01', 'Tier 1A', '9007199254740992']) {
+    assert.equal(snoozeConfig({ [id]: snooze }).snoozeErrors.length, 1);
+  }
+});
+
     test('sweeps select the newest eligible result across source events and ignored completions', async () => {
       const calls = [];
       const latest = await notifier.latestRun(1, repository, async (path) => {
@@ -784,7 +939,7 @@ test('discovery isolates per-workflow API and malformed-state errors without los
           execFileSync('zip', ['-j', zipPath, statePath]);
           return readFileSync(zipPath).toString('base64');
         };
-        const execute = (discovery, current = source, discoveryFailure = false) => {
+        const execute = (discovery, current = source, discoveryFailure = false, snoozes = {}) => {
           const mock = `
             Date.now = () => ${morning};
             const source = ${JSON.stringify(current)};
@@ -830,6 +985,7 @@ test('discovery isolates per-workflow API and malformed-state errors without los
               CI_SLACK_DISCOVER: String(discovery), CI_SLACK_WORKFLOW_ID: '1',
               CI_SLACK_WORKFLOWS: JSON.stringify(config.workflowNames),
               CI_SLACK_BRANCH: config.branch, CI_SLACK_CALLER_PATH: config.callerPath,
+              CI_SLACK_REMINDER_SNOOZES: JSON.stringify(snoozes),
               CI_SLACK_TEST_DELIVERY: 'false',
             },
             encoding: 'utf8',
@@ -838,6 +994,22 @@ test('discovery isolates per-workflow API and malformed-state errors without los
           return result;
         };
 
+        const snoozed = execute(true, source, false, { 1: snooze });
+        assert.match(snoozed.stdout, /"decision":"suppressed","reason":"snoozed"/);
+        assert.match(snoozed.stdout, /"snooze_reason":"Known failure; waiting for upstream fix"/);
+        assert.match(snoozed.stdout, /"snooze_until":"2026-11-20T15:00:00Z"/);
+        assert.equal(readFileSync(outputPath, 'utf8'), 'workflow-ids=[]\ndiscovery-errors=0\n');
+        rmSync(outputPath);
+        const snoozedJob = execute(false, source, false, { 1: snooze });
+        assert.doesNotMatch(snoozedJob.stdout, /MOCK_REMINDER_DELIVERY/);
+        assert.match(snoozedJob.stdout, /"decision":"suppressed","reason":"snoozed"/);
+        assert.deepEqual(JSON.parse(readFileSync(statePath)), transition(source, undefined, repository, { now }).state);
+        assert.equal(readFileSync(outputPath, 'utf8'), 'save-state=true\n');
+        rmSync(outputPath);
+        const invalid = execute(true, source, true, { 2: { ...snooze, until: 'invalid' } });
+        assert.match(invalid.stderr, /"decision":"discovery-failed","workflow_id":"2".*Invalid reminder-snoozes/);
+        assert.equal(readFileSync(outputPath, 'utf8'), 'workflow-ids=[1]\ndiscovery-errors=1\n');
+        rmSync(outputPath);
         const partial = execute(true, source, true);
         assert.match(partial.stderr, /"decision":"discovery-failed".*"workflow_id":2/);
         assert.equal(readFileSync(outputPath, 'utf8'), 'workflow-ids=[1]\ndiscovery-errors=1\n');
@@ -859,7 +1031,7 @@ test('discovery isolates per-workflow API and malformed-state errors without los
         execute(true);
         assert.equal(readFileSync(outputPath, 'utf8'), 'workflow-ids=[]\ndiscovery-errors=0\n');
 
-        const recovered = execute(false, run({ run_number: 2 }));
+        const recovered = execute(false, run({ run_number: 2 }), false, { 1: snooze });
         assert.doesNotMatch(recovered.stdout, /MOCK_REMINDER_DELIVERY/);
         assert.match(recovered.stdout, /"reason":"recovered"/);
         assert.equal(JSON.parse(readFileSync(statePath)).failing, false);

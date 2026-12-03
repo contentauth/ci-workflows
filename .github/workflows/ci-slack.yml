@@ -14,6 +14,10 @@ on:
         type: string
         required: true
         description: Path of the caller workflow, used to verify saved-state provenance.
+      reminder-snoozes:
+        type: string
+        default: '{}'
+        description: JSON object keyed by workflow ID, with failing_since, until (UTC), and reason.
       test-delivery:
         type: boolean
         default: false
@@ -59,6 +63,7 @@ jobs:
           CI_SLACK_BRANCH: ${{ inputs.branch }}
           CI_SLACK_WORKFLOWS: ${{ inputs.workflow-names }}
           CI_SLACK_CALLER_PATH: ${{ inputs.caller-workflow-path }}
+          CI_SLACK_REMINDER_SNOOZES: ${{ inputs.reminder-snoozes }}
           CI_SLACK_TEST_DELIVERY: ${{ inputs.test-delivery }}
           CI_SLACK_DISCOVER: 'true'
         run: node "$RUNNER_TEMP/ci-slack.mjs"
@@ -100,6 +105,7 @@ jobs:
           CI_SLACK_BRANCH: ${{ inputs.branch }}
           CI_SLACK_WORKFLOWS: ${{ inputs.workflow-names }}
           CI_SLACK_CALLER_PATH: ${{ inputs.caller-workflow-path }}
+          CI_SLACK_REMINDER_SNOOZES: ${{ inputs.reminder-snoozes }}
           CI_SLACK_TEST_DELIVERY: ${{ inputs.test-delivery }}
         run: node "$RUNNER_TEMP/ci-slack.mjs"
       - name: Save alert state

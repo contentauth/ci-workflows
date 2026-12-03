@@ -45,6 +45,7 @@ jobs:
       branch: main
       workflow-names: '["*"]'
       caller-workflow-path: .github/workflows/main-ci-slack.yml
+      reminder-snoozes: ${{ vars.CI_SLACK_REMINDER_SNOOZES }}
       test-delivery: ${{ github.event_name == 'workflow_dispatch' }}
     secrets:
       slack-webhook-url: ${{ secrets.SLACK_WEBHOOK_URL }}
@@ -71,6 +72,85 @@ It checks overall workflow conclusions, not individual jobs. A failed job with
 
 Run the wrapper manually on the configured branch to send a labeled test message
 without changing alert state. This is a real Slack post, not a dry run.
+
+### Snoozing one workflow's reminders
+
+The optional `reminder-snoozes` input above explicitly passes the calling
+repository's `CI_SLACK_REMINDER_SNOOZES` Actions variable. An unset/empty variable
+or `{}` disables snoozing. Pin the caller to a reviewed commit containing this
+input before adding the wiring; older revisions do not accept it. No additional
+permissions, token, or service are required.
+
+1. Find the workflow's numeric **workflow ID**, not a run ID:
+
+   ```sh
+   gh api repos/contentauth/c2pa-rs/actions/workflows --paginate \
+     --jq '.workflows[] | [.id, .name, .path] | @tsv'
+   ```
+
+2. Find its current incident's `failing_since` in the latest successfully saved
+   `ci-slack-state-WORKFLOW_ID` artifact, or in the matching notifier decision log
+   from that successful caller execution:
+
+   ```sh
+   gh run list --repo contentauth/c2pa-rs --workflow main-ci-slack.yml --limit 10
+   gh run view CALLER_RUN_ID --repo contentauth/c2pa-rs --log
+   ```
+
+   Match `workflow_id` and copy the log's UTC `failing_since` exactly. The artifact
+   stores the same value as epoch milliseconds; convert with
+   `new Date(state.failing_since).toISOString()` if reading the artifact.
+   Do not substitute the latest run's `updated_at`: the incident timestamp
+   survives subsequent failed runs. If there is no retained state yet, let the
+   initial failure alert and state upload succeed first.
+
+3. In the **calling repository**, open **Settings > Secrets and variables >
+   Actions > Variables**, then create/update `CI_SLACK_REMINDER_SNOOZES`.
+   Use a JSON object keyed by workflow ID. Replace the illustrative ID and
+   incident timestamp below with the values from steps 1–2, choose a future
+   UTC expiry, and supply a reason (not credentials):
+
+   ```json
+   {
+     "12345678": {
+       "failing_since": "2026-11-09T03:12:34Z",
+       "until": "2026-12-10T15:00:00Z",
+       "reason": "Preflight with Rust beta: known failure; waiting for upstream fix"
+     }
+   }
+   ```
+
+   Each entry must contain exactly `failing_since`, `until`, and a nonempty
+   `reason`. Timestamps must be UTC ISO timestamps ending in `Z`, with optional
+   three-digit milliseconds; `until` must be later than `failing_since`.
+   Add another workflow ID to snooze another incident independently.
+
+4. The next scheduled sweep logs `suppressed` / `snoozed` with `workflow_id`,
+   `snooze_reason`, and `snooze_until`. Only due reminders for the matching
+   incident are suppressed. **Every new eligible failed run or failed rerun
+   still alerts**, including failures first discovered by a sweep.
+   Other workflows and manual test delivery are unchanged.
+
+To **unsnooze**, remove that workflow's entry and save the variable. Use `{}` or
+delete the variable to unsnooze all workflows. At **expiration**, suppression
+stops automatically, including exactly at `until`. The next sweep at 03:00 UTC
+or 15:00 UTC (or its delayed execution) sends at most one due reminder, not a
+backlog; snoozing never marks reminders as delivered or postpones their slots.
+In-flight executions use the input snapshot they started with.
+
+An eligible **recovery** clears the persisted incident timestamp, ending its
+snooze. A later failure starts a new incident and its reminders remain enabled
+even if the old variable is unchanged and unexpired. To snooze that new incident,
+explicitly update `failing_since`; the notifier never edits repository variables.
+Deleting/expiring state also does not silently bind a snooze to a different
+incident.
+
+Invalid JSON or a non-object configuration fails visibly before processing.
+Invalid entries (including unknown fields or invalid workflow-ID keys) are
+reported as `discovery-failed` and fail the discovery job, while valid workflows
+still run. An invalid entry for a workflow also fails its completion job rather
+than silently accepting a snooze; correct/remove it promptly. Entries are checked
+even when expired or when their workflow has no eligible result.
 
 ### Security and operational behavior
 

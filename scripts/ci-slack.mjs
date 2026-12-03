@@ -19,6 +19,13 @@ function nextReminder(state) {
   );
 }
 
+function validUtcTimestamp(value) {
+  return typeof value === 'string' &&
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(value) &&
+    Number.isSafeInteger(Date.parse(value)) && Date.parse(value) >= 0 &&
+    new Date(value).toISOString().replace('.000Z', 'Z') === value.replace('.000Z', 'Z');
+}
+
 export function configuration(env) {
   const workflowNames = JSON.parse(env.CI_SLACK_WORKFLOWS);
   if (!Array.isArray(workflowNames) || !workflowNames.length ||
@@ -29,10 +36,36 @@ export function configuration(env) {
       !/^\.github\/workflows\/[^/]+\.ya?ml$/.test(env.CI_SLACK_CALLER_PATH)) {
     throw new Error('A branch and a valid caller-workflow-path are required');
   }
+  let reminderSnoozes;
+  try {
+    reminderSnoozes = JSON.parse(env.CI_SLACK_REMINDER_SNOOZES || '{}');
+  } catch {
+    throw new Error('reminder-snoozes must be a JSON object keyed by workflow ID');
+  }
+  if (!reminderSnoozes || typeof reminderSnoozes !== 'object' || Array.isArray(reminderSnoozes)) {
+    throw new Error('reminder-snoozes must be a JSON object keyed by workflow ID');
+  }
+  const snoozeErrors = [];
+  for (const [id, snooze] of Object.entries(reminderSnoozes)) {
+    if (!/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id)) ||
+        !snooze || typeof snooze !== 'object' || Array.isArray(snooze) ||
+        Object.keys(snooze).length !== 3 ||
+        !validUtcTimestamp(snooze.failing_since) || !validUtcTimestamp(snooze.until) ||
+        Date.parse(snooze.until) <= Date.parse(snooze.failing_since) ||
+        typeof snooze.reason !== 'string' || !snooze.reason.trim()) {
+      snoozeErrors.push({
+        workflow_id: id,
+        error: 'Invalid reminder-snoozes entry: require a positive workflow ID and exactly ' +
+          'failing_since, until (later UTC ISO timestamps ending in Z), and a nonempty reason',
+      });
+    }
+  }
   return {
     branch: env.CI_SLACK_BRANCH,
     workflowNames,
     callerPath: env.CI_SLACK_CALLER_PATH,
+    reminderSnoozes,
+    snoozeErrors,
   };
 }
 
@@ -49,6 +82,8 @@ export function transition(run, previous, repository, config, { now = Date.now()
   if (!eligible(run, repository, config)) {
     return { state: previous, alert: false, reason: 'ineligible' };
   }
+  const snoozeError = config.snoozeErrors?.find((error) => error.workflow_id === String(run.workflow_id));
+  if (snoozeError) throw new Error(snoozeError.error);
   if (previous) {
     if (
       previous.version !== 1 ||
@@ -105,6 +140,12 @@ export function transition(run, previous, repository, config, { now = Date.now()
   const reason = failing ? (newResult ? 'failure' :
     sweep && now >= nextReminder(state) ? 'reminder' : 'not-due') :
     previous?.failing ? 'recovered' : 'healthy';
+  const snooze = config.reminderSnoozes?.[run.workflow_id];
+  // The incident timestamp survives new failures but is cleared by recovery.
+  if (reason === 'reminder' && snooze &&
+      Date.parse(snooze.failing_since) === state.failing_since && now < Date.parse(snooze.until)) {
+    return { state, alert: false, reason: 'snoozed', snooze };
+  }
   const alert = reason === 'failure' || reason === 'reminder';
   if (alert) {
     state.last_alert_at = now;
@@ -144,10 +185,11 @@ export async function postSlack(webhook, text, fetcher = fetch) {
   }
 }
 
-function logDecision(decision, reason, run, state, now, log = console.log) {
+function logDecision(decision, reason, run, state, now, log = console.log, snooze) {
   log(JSON.stringify({
     decision, reason, workflow: run.name, workflow_id: run.workflow_id,
     run_number: run.run_number, run_attempt: run.run_attempt, run_url: run.html_url,
+    ...(snooze ? { snooze_until: snooze.until, snooze_reason: snooze.reason } : {}),
     ...(state?.failing_since !== undefined ? {
       failing_since: new Date(state.failing_since).toISOString(),
       next_reminder_due: new Date(nextReminder(state)).toISOString(),
@@ -174,7 +216,8 @@ export async function notify(run, previous, repository, send, config, options = 
       throw error;
     }
   }
-  logDecision(result.alert ? 'sent' : 'suppressed', result.reason, run, result.state, now, options.log);
+  logDecision(result.alert ? 'sent' : 'suppressed', result.reason, run, result.state, now,
+    options.log, result.snooze);
   return result.state;
 }
 
@@ -256,12 +299,16 @@ export async function latestRun(workflowId, repository, request, config) {
 
 export async function discover(repository, request, config, now = Date.now()) {
   const ids = [];
-  const errors = [];
+  const errors = [...(config.snoozeErrors ?? [])];
+  for (const error of errors) {
+    console.error(JSON.stringify({ decision: 'discovery-failed', ...error }));
+  }
   for (let page = 1; ; page++) {
     const { workflows } = await (await request(`/actions/workflows?per_page=100&page=${page}`)).json();
     for (const workflow of workflows) {
       if (workflow.state !== 'active' || workflow.path === config.callerPath ||
           (!config.workflowNames.includes('*') && !config.workflowNames.includes(workflow.name))) continue;
+      if (config.snoozeErrors?.some((error) => error.workflow_id === String(workflow.id))) continue;
       try {
         const run = await latestRun(workflow.id, repository, request, config);
         if (!run) {
@@ -275,7 +322,8 @@ export async function discover(repository, request, config, now = Date.now()) {
         const shouldProcess = result.alert || (previous?.failing &&
           (!result.state.failing || previous.failing_since === undefined));
         if (shouldProcess) ids.push(workflow.id);
-        logDecision(shouldProcess ? 'queued' : 'suppressed', result.reason, run, result.state, now);
+        logDecision(shouldProcess ? 'queued' : 'suppressed', result.reason, run, result.state, now,
+          console.log, result.snooze);
       } catch (error) {
         const failure = { workflow: workflow.name, workflow_id: workflow.id, error: error.message };
         errors.push(failure);
