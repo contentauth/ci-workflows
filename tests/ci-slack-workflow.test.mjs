@@ -106,3 +106,12 @@ test('completion and reminder jobs share the same per-workflow serialization key
   assert.equal(group('notify'), group('remind', { matrix: { 'workflow-id': source.workflow_id } }));
   assert.notEqual(group('notify'), group('remind', { matrix: { 'workflow-id': 2 } }));
 });
+
+test('caller snoozes reach discovery and the notification steps shared by completions and reminders', () => {
+  assert.match(workflow, /reminder-snoozes:\n        type: string\n        default: '\{\}'/);
+  for (const name of ['prepare', 'notify']) {
+    assert.match(job(name), /CI_SLACK_REMINDER_SNOOZES: \$\{\{ inputs.reminder-snoozes \}\}/);
+  }
+  assert.match(job('notify'), /steps: &notification-steps/);
+  assert.match(job('remind'), /steps: \*notification-steps/);
+});
